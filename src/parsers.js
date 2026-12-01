@@ -5,14 +5,21 @@ const mammoth = require('mammoth');
 const pdf = require('pdf-parse');
 
 async function extractFromFile(filePath, originalName) {
-  const ext = path.extname(originalName).toLowerCase();
-  if (ext === '.docx') {
-    try { return htmlToText((await mammoth.convertToHtml({ path: filePath })).value); }   // keeps headings, lists, tables
-    catch (_) { return (await mammoth.extractRawText({ path: filePath })).value; }
+  try {
+    const ext = path.extname(originalName).toLowerCase();
+    if (ext === '.docx') {
+      try { return htmlToText((await mammoth.convertToHtml({ path: filePath })).value); }   // keeps headings, lists, tables
+      catch (_) { return (await mammoth.extractRawText({ path: filePath })).value; }
+    }
+    if (ext === '.pdf') return (await pdf(fs.readFileSync(filePath))).text;
+    if (['.txt', '.md'].includes(ext)) return fs.readFileSync(filePath, 'utf8');
+    throw new Error(`Unsupported file type: ${ext}`);
+  } catch (error) {
+    if (['EACCES', 'EPERM'].includes(error.code)) {
+      throw new Error('No file access. Check the file permissions and upload the BRD again.');
+    }
+    throw error;
   }
-  if (ext === '.pdf') return (await pdf(fs.readFileSync(filePath))).text;
-  if (['.txt', '.md'].includes(ext)) return fs.readFileSync(filePath, 'utf8');
-  throw new Error(`Unsupported file type: ${ext}`);
 }
 
 // HTML -> plain text that keeps the structure: headings as "# Title", list items as "- item", table rows as "a | b".
@@ -39,19 +46,47 @@ function htmlToText(html) {
 }
 
 async function extractFromUrl(url) {
+  let parsedUrl;
+  try { parsedUrl = new URL(url); }
+  catch (_) { throw new Error('Invalid link. Paste a complete http(s) URL.'); }
+  if (!['http:', 'https:'].includes(parsedUrl.protocol)) throw new Error('Invalid link. Paste a complete http(s) URL.');
+
   // Google Docs -> plain-text export (doc must be shared "Anyone with the link can view")
   const g = url.match(/docs\.google\.com\/document\/d\/([\w-]+)/);
   const target = g ? `https://docs.google.com/document/d/${g[1]}/export?format=txt` : url;
+  const isGoogleDrive = ['docs.google.com', 'drive.google.com'].includes(parsedUrl.hostname.toLowerCase());
 
-  const res = await fetch(target, { redirect: 'follow' });
-  if (!res.ok) {
-    throw new Error(`Could not open link (HTTP ${res.status}). Set sharing to "Anyone with the link can view", or upload/paste the BRD instead.`);
+  let res;
+  try { res = await fetch(target, { redirect: 'follow' }); }
+  catch (error) {
+    throw new Error(`Could not reach this link. Check that the URL is correct and accessible from your network (${error.message}).`);
   }
   const type = res.headers.get('content-type') || '';
   const body = await res.text();
+  if (!res.ok) {
+    console.error(`[BRD link] HTTP ${res.status}; response body (first 300 chars): ${body.slice(0, 300)}`);
+    if ([401, 403].includes(res.status)) {
+      if (isGoogleDrive) throw new Error('No file access. Share the Google Drive file as "Anyone with the link can view", or upload it instead.');
+      throw new Error('This URL needs a login. Export or download the BRD and upload it instead.');
+    }
+    if ([400, 404, 410].includes(res.status)) throw new Error(`Invalid link. The server returned HTTP ${res.status}; check the URL and try again.`);
+    if (res.status === 413) throw new Error('File too large. Download a smaller copy of the BRD and upload it instead.');
+    throw new Error(`Could not open link (HTTP ${res.status}). Check that the link is publicly accessible, or upload the BRD instead.`);
+  }
   if (g) {
-    if (type.includes('text/html')) throw new Error('This Google Doc is private. Share it as "Anyone with the link can view", or upload the file instead.');
+    if (type.includes('text/html')) {
+      console.error(`[BRD link] HTTP ${res.status}; response body (first 300 chars): ${body.slice(0, 300)}`);
+      throw new Error('No file access. This Google Doc may be private; share it as "Anyone with the link can view", or upload it instead.');
+    }
     return body;
+  }
+  const finalUrl = res.url ? new URL(res.url) : parsedUrl;
+  const loginRedirect = res.redirected && /login|signin|sign-in|auth/i.test(finalUrl.pathname);
+  const loginPage = type.includes('text/html') &&
+    (/<input[^>]+type\s*=\s*["']?password/i.test(body) || /sign in to continue|log in to continue|authentication required/i.test(body));
+  if (loginRedirect || loginPage) {
+    console.error(`[BRD link] HTTP ${res.status}; response body (first 300 chars): ${body.slice(0, 300)}`);
+    throw new Error('This URL needs a login. Export or download the BRD and upload it instead.');
   }
   return type.includes('text/plain') ? body : htmlToText(body);
 }

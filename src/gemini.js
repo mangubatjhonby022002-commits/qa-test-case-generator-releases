@@ -10,7 +10,7 @@ const MODELS_URL = 'https://generativelanguage.googleapis.com/v1beta/models';
 
 // Checks the key with the smallest possible request: list the models the key can reach.
 // No BRD text, no user data - only the key itself.
-async function testConnection(key, { fetchImpl = globalThis.fetch, model = process.env.GEMINI_MODEL || 'gemini-3.5-flash' } = {}) {
+async function testConnection(key, { fetchImpl = globalThis.fetch, model = process.env.GEMINI_MODEL || 'gemini-2.5-flash-lite' } = {}) {
   const sanitized = cleanKey(key);
   if (!sanitized) return { ok: false, message: 'No API key configured yet.' };
   if (typeof fetchImpl !== 'function') return { ok: false, message: 'No network access available.' };

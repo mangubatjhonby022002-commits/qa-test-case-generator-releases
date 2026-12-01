@@ -60,26 +60,45 @@
   </div>
 
   <div class="card" id="keywarn" hidden>
-    <b>No Gemini API key configured.</b>
-    <span class="muted">Every QA user adds their own key in Settings. It is stored encrypted with the Windows key store and never leaves this computer.</span>
+    <b id="warntitle">No Gemini API key configured.</b>
+    <span class="muted" id="warndesc">Every QA user adds their own key in Settings. It is stored encrypted with the Windows key store and never leaves this computer.</span>
     <div class="row" style="margin-top:10px">
       <button type="button" id="warnsettings">Open Settings</button>
-      <span class="muted">Get a key at <a href="https://aistudio.google.com/apikey" target="_blank" rel="noreferrer">aistudio.google.com/apikey</a></span>
+      <span class="muted" id="warnhint">Get a key at <a href="https://aistudio.google.com/apikey" target="_blank" rel="noreferrer">aistudio.google.com/apikey</a></span>
     </div>
   </div>
 
   <div class="card" id="settings" hidden>
-    <h2>Gemini API key</h2>
-    <div class="muted" id="keystatus">Checking…</div>
-    <div class="row keyrow" style="margin-top:10px">
-      <input type="password" id="apikey" placeholder="Paste your Gemini API key" autocomplete="off" spellcheck="false">
-      <button class="ghost" type="button" id="pastekey" title="Paste from clipboard">📋 Paste</button>
-      <button class="ghost" type="button" id="togglekey">Show</button>
-      <button type="button" id="savekey">Save key</button>
-      <button class="ghost" type="button" id="clearkey">Clear</button>
-      <button class="ghost" type="button" id="testkey">Test connection</button>
+    <h2>AI Provider</h2>
+    <div class="modes" style="margin-bottom:14px">
+      <label class="mode"><input type="radio" name="provider" value="ollama" hidden checked><b>Local Ollama (Free, Offline)</b><span>Runs locally at localhost:11434 with qwen3:4b — no API key or internet needed</span></label>
+      <label class="mode"><input type="radio" name="provider" value="gemini" hidden><b>Google Gemini</b><span>Cloud API (requires Gemini API key; supports screenshots &amp; video)</span></label>
     </div>
-    <div class="muted" id="keymsg" style="margin-top:8px"></div>
+
+    <div id="ollama-settings">
+      <h2>Local Ollama Settings</h2>
+      <div class="muted" id="ollamastatus">Checking local Ollama…</div>
+      <div class="row" style="margin-top:10px">
+        <input type="text" id="ollamaurl" placeholder="http://localhost:11434" value="http://localhost:11434" style="flex:1;min-width:200px">
+        <input type="text" id="ollamamodel" placeholder="qwen3:4b" value="qwen3:4b" style="max-width:170px">
+        <button class="ghost" type="button" id="testollama">Test connection</button>
+      </div>
+      <div class="muted" id="ollamamsg" style="margin-top:8px"></div>
+    </div>
+
+    <div id="gemini-settings" hidden>
+      <h2>Gemini API key</h2>
+      <div class="muted" id="keystatus">Checking…</div>
+      <div class="row keyrow" style="margin-top:10px">
+        <input type="password" id="apikey" placeholder="Paste your Gemini API key" autocomplete="off" spellcheck="false">
+        <button class="ghost" type="button" id="pastekey" title="Paste from clipboard">📋 Paste</button>
+        <button class="ghost" type="button" id="togglekey">Show</button>
+        <button type="button" id="savekey">Save key</button>
+        <button class="ghost" type="button" id="clearkey">Clear</button>
+        <button class="ghost" type="button" id="testkey">Test connection</button>
+      </div>
+      <div class="muted" id="keymsg" style="margin-top:8px"></div>
+    </div>
 
     <h2 style="margin-top:22px">Updates</h2>
     <div class="muted" id="updatestatus">Checking…</div>
@@ -180,8 +199,10 @@
 
   <div class="card" id="results" hidden>
     <h2>Results</h2>
+    <div id="progressSummary" class="muted" style="margin-bottom:8px"></div>
     <table><thead><tr><th>Input</th><th>Mode</th><th>Status</th><th>Sheet / file</th></tr></thead><tbody id="rows"></tbody></table>
     <div class="row" style="margin-top:12px">
+      <button type="button" id="resumebtn" hidden>Resume generation</button>
       <span id="dls" class="row"></span>
       <a id="notes" href="#" hidden><button class="ghost" type="button">Assumptions &amp; notes (.txt)</button></a>
       <span class="muted" id="sum"></span>
@@ -275,12 +296,25 @@ function getSepNames() {
 }
 
 $('#go').onclick = async () => {
-  const st = await keyClient.status();
-  if (!st.configured) {
-    openSettings();
-    const m = $('#msg'); m.className = 'err';
-    m.textContent = 'No Gemini API key configured. Add your key in Settings first.';
-    return;
+  const prov = getProviderSettings();
+  if (prov.provider === 'gemini') {
+    const st = await keyClient.status();
+    if (!st.configured) {
+      openSettings();
+      const m = $('#msg'); m.className = 'err';
+      m.textContent = 'No Gemini API key configured. Add your key in Settings or switch to Local Ollama.';
+      return;
+    }
+  } else {
+    $('#msg').className = 'muted';
+    $('#msg').textContent = 'Checking local Ollama connection…';
+    const conn = await testOllama(false);
+    if (!conn.ok) {
+      openSettings();
+      const m = $('#msg'); m.className = 'err';
+      m.textContent = conn.message;
+      return;
+    }
   }
   if ($('#ptext').value.trim()) $('#padd').click();   // include text that was typed but not added
   const fd = new FormData();
@@ -293,39 +327,93 @@ $('#go').onclick = async () => {
   fd.append('outputMode', document.querySelector('input[name=out]:checked').value);
   fd.append('account', $('#account').value);
   fd.append('sepNames', JSON.stringify(getSepNames()));
+  fd.append('provider', prov.provider);
+  fd.append('ollamaUrl', prov.ollamaUrl);
+  fd.append('ollamaModel', prov.ollamaModel);
   if ($('#template').files[0]) fd.append('template', $('#template').files[0]);
 
   $('#go').disabled = true; $('#msg').textContent = 'Uploading…';
   $('#dls').innerHTML = ''; $('#notes').hidden = true; $('#sum').textContent = '';
+  $('#resumebtn').hidden = true; $('#progressSummary').textContent = '';
   const res = await fetch('/api/generate', { method: 'POST', body: fd });
   const data = await res.json();
-  if (!res.ok) { $('#msg').textContent = data.error; $('#go').disabled = false; return; }
+  if (!res.ok) { $('#msg').className = 'err'; $('#msg').textContent = data.error; $('#go').disabled = false; return; }
   sessionJobs.push(data.jobId);
   $('#msg').className = 'muted';
-  $('#msg').textContent = 'Working… you can leave this tab open.';
+  $('#msg').textContent = prov.provider === 'ollama'
+    ? `Working locally with Ollama (${prov.ollamaModel})…`
+    : 'Working… you can leave this tab open.';
   $('#results').hidden = false;
   poll(data.jobId);
 };
 
+let activeJobId = null;
 async function poll(id) {
+  activeJobId = id;
   const jr = await fetch(`/api/jobs/${id}`);
   if (!jr.ok) return;                      // job was removed (session ended)
   const job = await jr.json();
+  let totalDoneBatches = 0;
+  let totalBatches = 0;
+  let totalGenTCs = 0;
   $('#rows').innerHTML = job.items.map(i => {
+    totalDoneBatches += Number(i.completedBatches || 0);
+    totalBatches += Number(i.totalBatches || 0);
+    totalGenTCs += Number(i.generatedCount || i.count || 0);
     const notes = (i.assumptions.length || i.clarifications.length) ? `<details><summary class="muted">${i.assumptions.length} assumption(s) · ${i.clarifications.length} to clarify</summary>
       <ul>${i.assumptions.map(a => `<li>${esc(a)}</li>`).join('')}${i.clarifications.map(c => `<li><b>Clarify:</b> ${esc(c)}</li>`).join('')}</ul></details>` : '';
+    const batchBadge = i.totalBatches ? ` [${i.completedBatches}/${i.totalBatches} batches]` : '';
     const status = i.status === 'done' ? `Done · ${i.count} test cases${i.modules > 1 ? ' in ' + i.modules + ' modules' : ''}`
       : i.status === 'error' ? esc(i.error)
-      : i.status === 'generated' ? 'Generated · waiting for the others…' : i.status + '…' + (i.detail ? ' (' + i.detail + ')' : '');
+      : i.status === 'pending' ? `Pending · ${esc(i.error || 'run again')}`
+      : i.status === 'generated' ? `Generated · ${i.count || 0} TCs · waiting…`
+      : i.status + '…' + (i.detail ? ' (' + esc(i.detail) + ')' : batchBadge);
     return `<tr><td>${esc(i.name)}${notes}</td><td>${i.mode}</td><td class="${i.status === 'done' ? 'ok' : i.status === 'error' ? 'err' : ''}">${status}</td><td>${esc(i.sheet || '')}</td></tr>`;
   }).join('');
+
+  if (totalBatches > 0 || totalGenTCs > 0) {
+    const batchText = totalBatches > 0 ? `Completed batches: ${totalDoneBatches}/${totalBatches} · ` : '';
+    $('#progressSummary').textContent = `${batchText}Total generated test cases: ${totalGenTCs}`;
+  } else {
+    $('#progressSummary').textContent = '';
+  }
+
   if (!job.done) return setTimeout(() => poll(id), 1500);
-  $('#go').disabled = false; $('#msg').className = 'muted'; $('#msg').textContent = 'Finished.';
+  $('#go').disabled = false; $('#msg').className = 'muted'; $('#msg').textContent = job.canResume ? 'Paused / incomplete — click Resume to continue.' : 'Finished.';
   $('#endsession').hidden = false;
+  $('#resumebtn').hidden = !job.canResume;
   $('#sum').textContent = job.summary;
   $('#dls').innerHTML = (job.downloads || []).map(d => `<a href="${d.url}"><button type="button">Download ${esc(d.label)} (.xlsx)</button></a>`).join('');
   if (job.notesDownload) { $('#notes').href = job.notesDownload; $('#notes').hidden = false; }
 }
+
+$('#resumebtn').onclick = async () => {
+  if (!activeJobId) return;
+  const btn = $('#resumebtn');
+  btn.disabled = true;
+  $('#go').disabled = true;
+  $('#msg').className = 'muted';
+  $('#msg').textContent = 'Resuming from saved batches…';
+  try {
+    const res = await fetch(`/api/jobs/${activeJobId}/resume`, { method: 'POST' });
+    const data = await res.json();
+    if (!res.ok) {
+      $('#msg').className = 'err';
+      $('#msg').textContent = data.error || 'Could not resume job.';
+      btn.disabled = false;
+      $('#go').disabled = false;
+      return;
+    }
+    btn.hidden = true;
+    btn.disabled = false;
+    poll(activeJobId);
+  } catch (err) {
+    $('#msg').className = 'err';
+    $('#msg').textContent = `Resume failed: ${err.message}`;
+    btn.disabled = false;
+    $('#go').disabled = false;
+  }
+};
 // ---- End session: delete this session's data on the server, then reset the page ----
 function resetApp() {
   picked = []; pasted = []; renderPasted();
@@ -335,9 +423,9 @@ function resetApp() {
   $('#count').textContent = 'No files selected';
   $('#tname').textContent = 'Using templates/TC_Template.xlsx if none uploaded';
   document.querySelector('input[name=mode][value=comprehensive]').checked = true;
-  $('#rows').innerHTML = ''; $('#dls').innerHTML = ''; $('#sum').textContent = '';
+  $('#rows').innerHTML = ''; $('#dls').innerHTML = ''; $('#sum').textContent = ''; $('#progressSummary').textContent = '';
   $('#notes').hidden = true; $('#notes').removeAttribute('href');
-  $('#results').hidden = true; $('#endsession').hidden = true; $('#go').disabled = false;
+  $('#results').hidden = true; $('#endsession').hidden = true; $('#resumebtn').hidden = true; $('#go').disabled = false;
   $('#sep-name-list').innerHTML = ''; renderSepNames();
   sessionJobs = [];
 }
@@ -359,7 +447,78 @@ $('#endsession').onclick = async () => {
   btn.disabled = false;
 };
 
-// ---- Settings: the user's own Gemini API key and the update state ----
+// ---- AI Provider + Settings ----
+const PROVIDER_KEY = 'tcgen-provider';
+function getProviderSettings() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(PROVIDER_KEY) || '{}');
+    const checked = document.querySelector('input[name=provider]:checked')?.value;
+    return {
+      provider: checked || saved.provider || 'ollama',
+      ollamaUrl: ($('#ollamaurl')?.value || saved.ollamaUrl || 'http://localhost:11434').trim(),
+      ollamaModel: ($('#ollamamodel')?.value || saved.ollamaModel || 'qwen3:4b').trim()
+    };
+  } catch (_) {
+    return { provider: 'ollama', ollamaUrl: 'http://localhost:11434', ollamaModel: 'qwen3:4b' };
+  }
+}
+function saveProviderSettings() {
+  const s = getProviderSettings();
+  try { localStorage.setItem(PROVIDER_KEY, JSON.stringify(s)); } catch (_) {}
+  applyProviderUI(s);
+}
+function applyProviderUI(s = getProviderSettings()) {
+  const isOllama = s.provider === 'ollama';
+  $('#ollama-settings').hidden = !isOllama;
+  $('#gemini-settings').hidden = isOllama;
+  const radio = document.querySelector(`input[name=provider][value="${s.provider}"]`);
+  if (radio) radio.checked = true;
+}
+try {
+  const saved = JSON.parse(localStorage.getItem(PROVIDER_KEY) || '{}');
+  if (saved.ollamaUrl) $('#ollamaurl').value = saved.ollamaUrl;
+  if (saved.ollamaModel) $('#ollamamodel').value = saved.ollamaModel;
+  applyProviderUI({
+    provider: saved.provider === 'gemini' ? 'gemini' : 'ollama',
+    ollamaUrl: saved.ollamaUrl || 'http://localhost:11434',
+    ollamaModel: saved.ollamaModel || 'qwen3:4b'
+  });
+} catch (_) { applyProviderUI({ provider: 'ollama', ollamaUrl: 'http://localhost:11434', ollamaModel: 'qwen3:4b' }); }
+
+document.querySelectorAll('input[name=provider]').forEach(r => r.addEventListener('change', () => {
+  saveProviderSettings();
+  refreshKeyStatus();
+}));
+$('#ollamaurl').addEventListener('input', saveProviderSettings);
+$('#ollamamodel').addEventListener('input', saveProviderSettings);
+
+async function testOllama(showChecking = true) {
+  const s = getProviderSettings();
+  if (showChecking) {
+    $('#ollamamsg').className = 'muted';
+    $('#ollamamsg').textContent = 'Checking local Ollama…';
+  }
+  try {
+    const res = await fetch('/api/ollama/test', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: s.ollamaUrl, model: s.ollamaModel })
+    });
+    const r = await res.json();
+    $('#ollamastatus').textContent = r.ok ? `Ready · ${s.ollamaModel} at ${s.ollamaUrl}` : (r.running ? `Ollama running · model "${s.ollamaModel}" missing` : 'Ollama is not running');
+    $('#ollamamsg').className = r.ok ? 'ok' : 'err';
+    $('#ollamamsg').textContent = r.message;
+    return r;
+  } catch (err) {
+    const msg = `Could not check Ollama status: ${err.message}`;
+    $('#ollamastatus').textContent = 'Connection check failed';
+    $('#ollamamsg').className = 'err';
+    $('#ollamamsg').textContent = msg;
+    return { ok: false, message: msg };
+  }
+}
+$('#testollama').onclick = () => testOllama(true);
+
 function openSettings() { $('#settings').hidden = false; $('#opensettings').textContent = '⚙ Close settings'; }
 $('#opensettings').onclick = () => {
   const s = $('#settings');
@@ -433,6 +592,7 @@ const keyClient = {
 };
 
 async function refreshKeyStatus() {
+  const prov = getProviderSettings();
   const st = await keyClient.status();
   $('#keystatus').textContent = st.configured
     ? (st.source === 'app'
@@ -442,8 +602,30 @@ async function refreshKeyStatus() {
         : 'Using the key from .env. Save a key here to use your own.'))
     : 'No key configured yet. Paste your Gemini API key and save it - every QA user has their own key.';
   if (!st.secureStorage && api) $('#keystatus').textContent += ' Secure key storage is not available on this system, so a key cannot be saved here.';
-  $('#updateversion').textContent = st.model ? `Model: ${st.model}` : '';
-  $('#keywarn').hidden = st.configured;
+
+  if (prov.provider === 'ollama') {
+    const conn = await testOllama(false);
+    $('#updateversion').textContent = `Provider: Local Ollama (${prov.ollamaModel})`;
+    if (conn.ok) {
+      $('#keywarn').hidden = true;
+    } else {
+      $('#warntitle').textContent = conn.running
+        ? `Ollama model "${prov.ollamaModel}" is not installed.`
+        : 'Local Ollama is not running.';
+      $('#warndesc').textContent = conn.message;
+      $('#warnhint').innerHTML = conn.running
+        ? `Run <code>ollama pull ${esc(prov.ollamaModel)}</code> in terminal, or switch to Gemini in Settings.`
+        : 'Start the Ollama app (or run <code>ollama serve</code>), or switch to Gemini in Settings.';
+      $('#keywarn').hidden = false;
+    }
+  } else {
+    $('#updateversion').textContent = st.model ? `Provider: Gemini (${st.model})` : '';
+    $('#warntitle').textContent = 'No Gemini API key configured.';
+    $('#warndesc').textContent = 'Every QA user adds their own key in Settings. It is stored encrypted with the Windows key store and never leaves this computer.';
+    $('#warnhint').innerHTML = 'Get a key at <a href="https://aistudio.google.com/apikey" target="_blank" rel="noreferrer">aistudio.google.com/apikey</a>';
+    $('#keywarn').hidden = st.configured;
+  }
+
   ['savekey', 'clearkey', 'testkey', 'togglekey', 'pastekey'].forEach(id => {
     const el = $('#' + id);
     if (el) el.disabled = false;
@@ -534,8 +716,8 @@ if (api) {
   api.updater.onEvent(showUpdateState);
   api.updater.state().then(showUpdateState);
   api.onOpenSettings(openSettings);
-  refreshKeyStatus();
 }
+refreshKeyStatus();
 
 // Remember the output format and account name as defaults (change them any time).
 try {

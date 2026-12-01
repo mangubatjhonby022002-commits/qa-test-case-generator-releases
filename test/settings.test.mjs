@@ -108,7 +108,7 @@ const fakeSafeStorage = {
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async (url, options) => {
     calls.push({ url, headers: options.headers });
-    return new Response(JSON.stringify({ models: [{ name: 'models/gemini-3.8-flash' }] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    return new Response(JSON.stringify({ models: [{ name: 'models/gemini-2.5-flash-lite' }] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
   };
   try {
     const result = await testConnection(TEST_KEY);
@@ -148,7 +148,9 @@ const fakeSafeStorage = {
   const { app } = require('../server.js');
   const server = app.listen(0);
   try {
-    const res = await fetch(`http://127.0.0.1:${server.address().port}/api/generate`, { method: 'POST' });
+    const form = new FormData();
+    form.append('provider', 'gemini');
+    const res = await fetch(`http://127.0.0.1:${server.address().port}/api/generate`, { method: 'POST', body: form });
     assert.strictEqual(res.status, 400, 'Test 9 Failed: the run must be refused without a key');
     const body = await res.json();
     assert.match(body.error, /API key/i, 'Test 9 Failed: the message must name the missing key');

@@ -61,7 +61,7 @@ function createKeyStore({ safeStorage = electronPart('safeStorage'), dir = null,
       source: saved ? 'app' : (key ? 'env' : 'none'),
       secureStorage: encryptionAvailable(),
       storagePath: filePath,
-      model: env.GEMINI_MODEL || 'gemini-3.8-flash'
+      model: env.GEMINI_MODEL || 'gemini-2.5-flash-lite'
     };
   }
 

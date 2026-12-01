@@ -26,7 +26,10 @@ function readRelease() {
   const sha = (info.match(/sha512:\s*(\S+)/) || [])[1];
   const size = Number((info.match(/^\s*size:\s*(\d+)/m) || [])[1]);
   if (!version || !file || !sha) throw new Error('dist/latest.yml is not readable - run "npm run dist" first.');
-  const onDisk = fs.readdirSync(DIST).find(f => f.toLowerCase().endsWith('.exe') && !f.endsWith('.blockmap'));
+  const onDisk = fs.readdirSync(DIST).find(f => {
+    const fileVersion = f.match(/(\d+\.\d+\.\d+)\.exe$/i);
+    return fileVersion && fileVersion[1] === version;
+  });
   if (!onDisk) throw new Error('No installer in dist/ - run "npm run dist" first.');
   return {
     version,

@@ -15,6 +15,8 @@ const { writeWorkbook } = require('./src/templateWriter');
 const { createCleaner } = require('./src/session');
 const { getKeyStore, cleanKey } = require('./src/keyStore');
 const { testConnection } = require('./src/gemini');
+const { testOllamaConnection, normalizeOllamaUrl, getOllamaModel } = require('./src/ollama');
+const { validateWorkbookSpecs } = require('./src/requirements');
 
 const PORT = process.env.PORT || 3000;
 const CONCURRENCY = Number(process.env.CONCURRENCY || 3);
@@ -23,6 +25,7 @@ const CONCURRENCY = Number(process.env.CONCURRENCY || 3);
 const DEFAULT_TEMPLATE = process.env.APP_TEMPLATE_PATH || path.join(__dirname, 'templates', 'TC_Template.xlsx');
 const TMP = process.env.APP_TMP_DIR || path.join(__dirname, 'tmp');
 const OUT = process.env.APP_OUT_DIR || path.join(__dirname, 'output');
+const MAX_UPLOAD_MB = Number(process.env.MAX_UPLOAD_MB || 200);
 const AUTOMATION = String(process.env.AUTOMATION_SHEET || 'off').toLowerCase() === 'on';
 const URLS = {
   admin: process.env.ADMIN_PORTAL_URL || '',
@@ -31,7 +34,7 @@ const URLS = {
 [TMP, OUT].forEach(d => fs.mkdirSync(d, { recursive: true }));
 
 const app = express();
-const upload = multer({ dest: TMP, limits: { fileSize: Number(process.env.MAX_UPLOAD_MB || 200) * 1024 * 1024 } });
+const upload = multer({ dest: TMP, limits: { fileSize: MAX_UPLOAD_MB * 1024 * 1024 } });
 const MEDIA_SET_BYTES = 12 * 1024 * 1024;   // screenshots are sent to the AI in sets of at most 12 MB / 15 images
 const MEDIA_SET_MAX = 15;
 app.use(express.static(path.join(__dirname, 'public')));
@@ -45,45 +48,96 @@ const UNSUPPORTED_DOCS = ['.doc', '.rtf', '.odt', '.ppt', '.pptx', '.xls', '.xls
 const cleanMode = m => (String(m || '').toLowerCase().startsWith('smoke') ? 'smoke' : 'comprehensive');
 const safeName = s => String(s).replace(/\.[^.]+$/, '').replace(/[^\w\- ]+/g, '_').trim().slice(0, 60) || 'Input';
 
-async function runPool(items, limit, worker) {
+async function runPool(items, limit, worker, shouldStop = () => false) {
   let i = 0;
   await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => {
-    while (i < items.length) await worker(items[i++]);
+    while (i < items.length && !shouldStop()) await worker(items[i++]);
   }));
+}
+
+function resolveRequestProvider(explicit) {
+  const p = String(explicit || '').toLowerCase().trim();
+  if (p === 'ollama' || p === 'gemini') return p;
+  const envP = String(process.env.AI_PROVIDER || '').toLowerCase().trim();
+  if (envP === 'ollama' || envP === 'gemini') return envP;
+  if (process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== 'your_key_here') return 'gemini';
+  return 'ollama';
 }
 
 async function processItem(job, item) {
   try {
     if (job.cancelled) { item.status = 'cancelled'; return; }
-    if (item.status === 'error') return;          // rejected when the run was created (e.g. unsupported format)
+    if (item.status === 'error' && !item.resumable) return;          // rejected when the run was created (e.g. unsupported format)
     item.status = 'reading';
-    let text;
+    let text = item.cachedText;
     let media;
-    if (item.type === 'media') media = await loadMedia(item.files);
-    else if (item.type === 'file') text = await extractFromFile(item.path, item.originalName);
-    else if (item.type === 'url') text = await extractFromUrl(item.url);
-    else text = item.text;
+    if (!text) {
+      if (item.type === 'media') media = await loadMedia(item.files);
+      else if (item.type === 'file') text = await extractFromFile(item.path, item.originalName);
+      else if (item.type === 'url') text = await extractFromUrl(item.url);
+      else text = item.text;
+    }
     // Short issue summaries are fine - only reject empty input.
     if (item.type !== 'media' && (!text || text.trim().length < 15)) throw new Error('No readable text found in this input.');
+    if (item.type !== 'media') item.cachedText = text;
 
     if (job.cancelled) { item.status = 'cancelled'; return; }
+    if (job.stopping) {
+      item.status = 'pending';
+      item.resumable = true;
+      item.error = job.stopReason === 'quota_exhausted'
+        ? 'Quota exhausted, run again'
+        : job.stopReason === 'ollama_unreachable'
+          ? 'Ollama not running — start Ollama and click Resume'
+          : 'Rate limited, run again';
+      return;
+    }
     item.status = 'generating';
     item.analysis = await analyzeInput({
       text, media, inputType: item.inputType, sourceName: item.name,
       moduleHint: item.moduleHint, portalHint: item.portalHint, mode: item.mode, automation: AUTOMATION,
-      onProgress: msg => { if (!job.cancelled) item.detail = msg; }
+      provider: job.provider, ollamaUrl: job.ollamaUrl, ollamaModel: job.ollamaModel,
+      checkpointDir: path.join(TMP, 'checkpoints'),
+      onProgress: msg => { if (!job.cancelled) item.detail = msg; },
+      onProgressInfo: info => {
+        if (job.cancelled) return;
+        item.completedBatches = info.completedBatches;
+        item.totalBatches = info.totalBatches;
+        item.generatedCount = info.generatedCount;
+      }
     });
     if (job.cancelled) { delete item.analysis; item.status = 'cancelled'; return; }
     const total = item.analysis.modules.reduce((n, m) => n + m.testCases.length, 0);
     if (!total) throw new Error('The AI returned no test cases. Try again or add more detail.');
     item.count = total;
+    item.generatedCount = total;
     item.modules = item.analysis.modules.filter(m => m.testCases.length).length;
+    item.resumable = false;
+    delete item.cachedText;
     item.status = 'generated';
   } catch (e) {
     const stage = item.status;
-    item.status = 'error';
-    item.error = `(${stage}) ${e.message}`;
-    console.error(`[${item.name}] failed while ${stage}:`, e.stack);
+    if (e.code === 'RATE_LIMITED' || e.code === 'QUOTA_EXHAUSTED') {
+      const quotaExhausted = e.code === 'QUOTA_EXHAUSTED';
+      item.status = 'pending';
+      item.resumable = true;
+      item.error = quotaExhausted ? 'Quota exhausted, run again' : 'Rate limited, run again';
+      job.stopping = true;
+      if (quotaExhausted || !job.stopReason) job.stopReason = quotaExhausted ? 'quota_exhausted' : 'rate_limited';
+      console.warn(`[${item.name}] ${quotaExhausted ? 'daily quota exhausted' : 'rate limited after retries'}; stopping the batch.`);
+    } else if (['OLLAMA_UNREACHABLE', 'OLLAMA_MODEL_MISSING', 'OLLAMA_TIMEOUT'].includes(e.code)) {
+      item.status = 'pending';
+      item.resumable = true;
+      item.error = e.message;
+      job.stopping = true;
+      job.stopReason = 'ollama_unreachable';
+      console.warn(`[${item.name}] Ollama interrupted (${e.code}); completed batches preserved for resume.`);
+    } else {
+      item.status = 'error';
+      item.resumable = Boolean(item.cachedText);
+      item.error = `(${stage}) ${e.message}`;
+      console.error(`[${item.name}] failed while ${stage}:`, e.stack);
+    }
   } finally {
     if (item.path) fs.unlink(item.path, () => {});
     for (const f of item.files || []) fs.unlink(f.path, () => {});
@@ -95,7 +149,20 @@ async function processItem(job, item) {
 //   separate -> one workbook per module (its own Summary; module sheet is 1.0 / 1.1 inside it)
 async function finishJob(job) {
   if (job.cancelled) { job.done = true; return; }
-  const ok = job.items.filter(i => i.status === 'generated');
+  if (job.stopping) {
+    for (const item of job.items) {
+      if (item.status === 'queued') {
+        item.status = 'pending';
+        item.resumable = true;
+        item.error = job.stopReason === 'quota_exhausted'
+          ? 'Quota exhausted, run again'
+          : job.stopReason === 'ollama_unreachable'
+            ? 'Ollama not running — start Ollama and click Resume'
+            : 'Rate limited, run again';
+      }
+    }
+  }
+  const ok = job.items.filter(i => (i.status === 'generated' || i.status === 'done') && i.analysis);
   try {
     if (ok.length) {
       const { specs, itemSheets, notes, removed } = consolidate(ok);
@@ -143,6 +210,7 @@ async function finishJob(job) {
       const warnings = [];
       let steps = 0;
       for (const o of outputs) {
+        validateWorkbookSpecs(o.specs);
         const result = await writeWorkbook({ templatePath: job.templatePath, outPath: path.join(OUT, job.id, o.fileName), specs: o.specs, urls: URLS, automation: AUTOMATION });
         steps += result.automationRows;
         warnings.push(...result.warnings);
@@ -155,41 +223,79 @@ async function finishJob(job) {
       ok.forEach(it => { it.sheet = [...(it.sheetSet || itemSheets.get(it.id) || [])].join(', ') || 'already covered by other inputs'; delete it.sheetSet; });
 
       job.summary = `${outputs.length} workbook(s), ${specs.length} module sheet(s)` + (AUTOMATION ? `, ${steps} automation step(s)` : '') + (removed ? `, ${removed} duplicate(s) skipped` : '');
+      if (job.stopping) {
+        job.summary += job.stopReason === 'quota_exhausted'
+          ? '. Gemini daily quota exhausted; pending BRDs are ready to run again.'
+          : job.stopReason === 'ollama_unreachable'
+            ? '. Local Ollama interrupted; completed batches were saved — click Resume.'
+            : '. Rate limited: pending BRDs are ready to run again.';
+      }
       const noteText = [notes, ...(warnings.length ? ['', 'Automation notes:', ...warnings.map(w => `  - ${w}`)] : [])].join('\n').trim();
       if (noteText) {
         job.notesFile = `Assumptions_and_Notes_${stamp}.txt`;
         fs.writeFileSync(path.join(OUT, job.id, job.notesFile), noteText);
       }
       ok.forEach(it => { it.status = 'done'; });
+    } else if (job.stopping) {
+      job.summary = job.stopReason === 'quota_exhausted'
+        ? 'Stopped because the Gemini daily quota is exhausted. Pending BRDs are ready to run again.'
+        : job.stopReason === 'ollama_unreachable'
+          ? 'Stopped because Ollama is not reachable or timed out. Completed batches are saved — start Ollama and click Resume.'
+          : 'Stopped after rate limiting. Pending BRDs are ready to run again.';
     }
   } catch (e) {
     console.error('Workbook write failed:', e.message);
     ok.forEach(it => { it.status = 'error'; it.error = `(writing) ${e.message}`; });
   }
-  // Keep only what the results table needs. Test case content, pasted text and uploads are dropped from memory now.
+  const hasResumable = job.items.some(it => it.resumable);
+  // Keep only what the results table needs unless resumable items remain.
   for (const it of job.items) {
-    it.assumptions = it.analysis?.assumptions || [];
-    it.clarifications = it.analysis?.clarifications || [];
-    delete it.analysis; delete it.text; delete it.path; delete it.files;
+    it.assumptions = it.analysis?.assumptions || it.assumptions || [];
+    it.clarifications = it.analysis?.clarifications || it.clarifications || [];
+    if (!hasResumable) {
+      delete it.analysis; delete it.text; delete it.path; delete it.files; delete it.cachedText;
+    }
+  }
+  if (!hasResumable && job.templateTmp) {
+    fs.unlink(job.templateTmp, () => {});
+    job.templateTmp = null;
   }
   job.done = true;
 }
 
 app.post('/api/generate',
   upload.fields([{ name: 'brds', maxCount: 200 }, { name: 'template', maxCount: 1 }]),
-  (req, res) => {
+  async (req, res) => {
     const mode = cleanMode(req.body.mode);
     const id = randomUUID();
+    const provider = resolveRequestProvider(req.body.provider);
+    const ollamaUrl = normalizeOllamaUrl(req.body.ollamaUrl);
+    const ollamaModel = getOllamaModel(req.body.ollamaModel);
 
-    // Without a key there is nothing the AI can do - point the user to Settings.
-    if (!getKeyStore().status().configured) {
-      return res.status(400).json({ error: 'No Gemini API key configured. Add your key in the app under Settings, or set GEMINI_API_KEY in .env.' });
+    const cleanupUploads = () => {
+      for (const f of req.files?.brds || []) fs.unlink(f.path, () => {});
+      for (const f of req.files?.template || []) fs.unlink(f.path, () => {});
+    };
+
+    if (provider === 'gemini') {
+      // Without a key there is nothing Gemini can do - point the user to Settings.
+      if (!getKeyStore().status().configured) {
+        cleanupUploads();
+        return res.status(400).json({ error: 'No Gemini API key configured. Add your key in the app under Settings, or switch AI Provider to Local Ollama.' });
+      }
+    } else {
+      const conn = await testOllamaConnection({ url: ollamaUrl, model: ollamaModel });
+      if (!conn.ok) {
+        cleanupUploads();
+        return res.status(400).json({ error: conn.message });
+      }
     }
 
     let templatePath = DEFAULT_TEMPLATE;
     const t = req.files?.template?.[0];
     if (t) { templatePath = `${t.path}.xlsx`; fs.renameSync(t.path, templatePath); }
     if (!fs.existsSync(templatePath)) {
+      cleanupUploads();
       return res.status(400).json({ error: 'No template found. Upload your template (.xlsx) or put it at templates/TC_Template.xlsx.' });
     }
 
@@ -259,6 +365,7 @@ app.post('/api/generate',
 
     const job = {
       id, templatePath, items, done: false, createdAt: Date.now(), templateTmp: t ? templatePath : null,
+      provider, ollamaUrl, ollamaModel,
       outputMode: String(req.body.outputMode) === 'separate' ? 'separate' : 'single',
       account: String(req.body.account || '').trim(),
       sepNames: (() => { try { return JSON.parse(req.body.sepNames || '{}'); } catch (_) { return {}; } })()
@@ -266,13 +373,43 @@ app.post('/api/generate',
     jobs.set(id, job);
     res.json({ jobId: id });
 
-    runPool(items, CONCURRENCY, it => processItem(job, it))
+    // Sequential execution for local Ollama (1 at a time) to avoid exhausting 6 GB GPU VRAM.
+    const limit = provider === 'ollama' ? 1 : CONCURRENCY;
+    runPool(items, limit, it => processItem(job, it), () => job.stopping)
       .then(() => finishJob(job))
       .finally(() => {
-        if (t) fs.unlink(templatePath, () => {});
         if (job.cancelled) cleaner.endSession([job.id]);   // ended while running: remove anything written meanwhile
       });
   });
+
+app.post('/api/jobs/:id/resume', async (req, res) => {
+  const job = jobs.get(req.params.id);
+  if (!job) return res.status(404).json({ error: 'Job not found' });
+  const pending = job.items.filter(i => i.resumable && (i.status === 'pending' || i.status === 'error'));
+  if (!pending.length) return res.status(400).json({ error: 'No pending or resumable items left in this job.' });
+
+  if (job.provider === 'ollama') {
+    const conn = await testOllamaConnection({ url: job.ollamaUrl, model: job.ollamaModel });
+    if (!conn.ok) return res.status(400).json({ error: conn.message });
+  }
+
+  job.done = false;
+  job.stopping = false;
+  job.stopReason = null;
+  for (const it of pending) {
+    it.status = 'queued';
+    it.error = null;
+    it.detail = 'resuming…';
+  }
+  res.json({ ok: true, jobId: job.id, resumed: pending.length });
+
+  const limit = job.provider === 'ollama' ? 1 : CONCURRENCY;
+  runPool(pending, limit, it => processItem(job, it), () => job.stopping)
+    .then(() => finishJob(job))
+    .finally(() => {
+      if (job.cancelled) cleaner.endSession([job.id]);
+    });
+});
 
 app.get('/api/jobs/:id', (req, res) => {
   const job = jobs.get(req.params.id);
@@ -280,14 +417,37 @@ app.get('/api/jobs/:id', (req, res) => {
   const link = f => (f ? `/api/download/${job.id}/${encodeURIComponent(f)}` : null);
   res.json({
     done: job.done,
+    provider: job.provider,
+    canResume: job.done && job.items.some(i => i.resumable && (i.status === 'pending' || i.status === 'error')),
     summary: job.summary || '',
     downloads: (job.downloads || []).map(d => ({ label: d.label, url: link(d.file) })),
     notesDownload: link(job.notesFile),
     items: job.items.map(i => ({
-      id: i.id, name: i.name, mode: i.mode, status: i.status, error: i.error, count: i.count, modules: i.modules, detail: i.detail, sheet: i.sheet,
+      id: i.id, name: i.name, mode: i.mode, status: i.status, error: i.error, count: i.count,
+      modules: i.modules, detail: i.detail, sheet: i.sheet,
+      completedBatches: i.completedBatches || 0,
+      totalBatches: i.totalBatches || 0,
+      generatedCount: i.generatedCount || i.count || 0,
+      resumable: Boolean(i.resumable),
       assumptions: i.assumptions || [], clarifications: i.clarifications || []
     }))
   });
+});
+
+app.post('/api/ollama/test', async (req, res) => {
+  const result = await testOllamaConnection({
+    url: req.body?.url,
+    model: req.body?.model
+  });
+  res.json(result);
+});
+
+app.get('/api/ollama/test', async (req, res) => {
+  const result = await testOllamaConnection({
+    url: req.query?.url,
+    model: req.query?.model
+  });
+  res.json(result);
 });
 
 app.get('/api/download/:jobId/:file', (req, res) => {
@@ -319,7 +479,7 @@ app.post('/api/key/save', (req, res) => {
     return res.json(r);
   }
   process.env.GEMINI_API_KEY = cleaned;
-  res.json({ ok: true, status: { configured: true, source: 'session', secureStorage: false, model: process.env.GEMINI_MODEL || 'gemini-3.5-flash' } });
+  res.json({ ok: true, status: { configured: true, source: 'session', secureStorage: false, model: process.env.GEMINI_MODEL || 'gemini-2.5-flash-lite' } });
 });
 
 app.post('/api/key/clear', (req, res) => {
@@ -354,6 +514,9 @@ if (left.removed) console.log(`Removed ${left.removed} leftover temp item(s) fro
 setInterval(() => cleaner.sweepExpired(SESSION_TTL_MS), 5 * 60 * 1000).unref();
 
 app.use((err, req, res, next) => {
+  if (err instanceof multer.MulterError && err.code === 'LIMIT_FILE_SIZE') {
+    return res.status(413).json({ error: `File too large. Maximum upload size is ${MAX_UPLOAD_MB} MB.` });
+  }
   res.status(400).json({ error: `Upload failed: ${err.message}` });
 });
 

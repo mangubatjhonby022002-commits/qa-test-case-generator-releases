@@ -47,12 +47,21 @@ function loadEnvironment() {
     dotenv.config({ path: envNextToExe });
   } else {
     const sampleEnv = [
-      '# Gemini Service Configuration',
-      '# Every QA user can also enter the key in the app: Settings -> Gemini API key.',
+      '# AI Provider Configuration (ollama = free local AI, gemini = Google Gemini API)',
+      'AI_PROVIDER=ollama',
+      'OLLAMA_URL=http://localhost:11434',
+      'OLLAMA_MODEL=qwen3:4b',
+      'OLLAMA_NUM_CTX=8192',
+      'OLLAMA_TEMPERATURE=0.2',
+      '',
+      '# Gemini Service Configuration (optional)',
+      '# Every QA user can also enter the key in the app: Settings -> AI Provider -> Gemini.',
       '# It is then stored encrypted with the Windows key store (per Windows user).',
       '# GEMINI_API_KEY=',
       '',
-      'GEMINI_MODEL=gemini-3.8-flash',
+      'GEMINI_MODEL=gemini-2.5-flash-lite',
+      'GEMINI_MAX_RETRIES=3',
+      'GEMINI_DELAY_MS=8000',
       'CONCURRENCY=3',
       'AUTOMATION_SHEET=off',
       ''

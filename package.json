@@ -1,6 +1,6 @@
 {
   "name": "brd-tc-generator",
-  "version": "1.0.1",
+  "version": "1.0.3",
   "description": "Generate test cases from BRDs (links, files or folders) straight into your own TC template.",
   "main": "main.js",
   "scripts": {
@@ -10,7 +10,7 @@
     "pack": "electron-builder --dir",
     "dist": "electron-builder --win --publish never",
     "release": "electron-builder --win --publish always",
-    "test": "node test/sections.test.mjs && node test/consolidate.test.mjs && node test/settings.test.mjs && node test/updater.test.mjs",
+    "test": "node test/sections.test.mjs && node test/consolidate.test.mjs && node test/settings.test.mjs && node test/generator-retry.test.mjs && node test/parser-errors.test.mjs && node test/server-rate-limit.test.mjs && node test/smoke-single-call.test.mjs && node test/updater.test.mjs && node test/ollama-local.test.mjs",
     "test:updater:feed": "electron scripts/verify-updater-feed.cjs",
     "release:assets": "node scripts/stage-release-assets.cjs",
     "release:check": "node scripts/check-live-updates.cjs"

@@ -31,7 +31,10 @@ if (!version || !assetName) {
   process.exit(1);
 }
 
-const onDisk = fs.readdirSync(DIST).find(f => f.toLowerCase().endsWith('.exe') && !f.endsWith('.blockmap'));
+const onDisk = fs.readdirSync(DIST).find(f => {
+  const fileVersion = f.match(/(\d+\.\d+\.\d+)\.exe$/i);
+  return fileVersion && fileVersion[1] === version;
+});
 if (!onDisk) {
   console.error('No installer in dist/ - run "npm run dist" first.');
   process.exit(1);
